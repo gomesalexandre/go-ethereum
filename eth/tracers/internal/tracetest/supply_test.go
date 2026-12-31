@@ -598,6 +598,214 @@ func TestSupplySelfdestructItselfAndRevert(t *testing.T) {
 	compareAsJSON(t, expected, actual)
 }
 
+func requireReceiptSuccess(t *testing.T, chain *core.BlockChain, number uint64) {
+	t.Helper()
+	block := chain.GetBlockByNumber(number)
+	receipts := chain.GetReceiptsByHash(block.Hash())
+	if len(receipts) == 0 {
+		t.Fatalf("block %d has no receipts", number)
+	}
+	if receipts[0].Status != types.ReceiptStatusSuccessful {
+		t.Fatalf("block %d receipt status %d, want success", number, receipts[0].Status)
+	}
+}
+
+// TestSupplyPreexistingSelfdestructToSelf checks EIP-6780: a contract that
+// existed before the transaction keeps its balance on SELFDESTRUCT-to-self,
+// so the supply tracer must not record a misc burn.
+func TestSupplyPreexistingSelfdestructToSelf(t *testing.T) {
+	var (
+		config  = *params.MergedTestChainConfig
+		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr1   = crypto.PubkeyToAddress(key1.PublicKey)
+		target  = common.HexToAddress("0x00000000000000000000000000000000000000aa")
+		eth1    = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
+		eth10   = new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))
+		gwei5   = new(big.Int).Mul(big.NewInt(5), big.NewInt(params.GWei))
+		alloc   = core.SystemContractAllocs()
+	)
+	alloc[addr1] = types.Account{Balance: eth10}
+	alloc[target] = types.Account{
+		Nonce:   1,
+		Code:    common.FromHex("0x30ff"), // ADDRESS SELFDESTRUCT
+		Balance: eth1,
+	}
+	gspec := &core.Genesis{
+		Config:  &config,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   alloc,
+	}
+	signer := types.LatestSigner(gspec.Config)
+
+	output, chain, err := testSupplyTracer(t, gspec, func(b *core.BlockGen) {
+		b.SetPoS()
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    0,
+			To:       &target,
+			Gas:      100000,
+			GasPrice: gwei5,
+		}), signer, key1)
+		b.AddTx(tx)
+	}, 1)
+	if err != nil {
+		t.Fatalf("failed to test supply tracer: %v", err)
+	}
+	requireReceiptSuccess(t, chain, 1)
+
+	statedb, _ := chain.State()
+	if got, exp := statedb.GetBalance(target), eth1; got.CmpBig(exp) != 0 {
+		t.Fatalf("pre-existing contract balance, got %v exp %v", got, exp)
+	}
+
+	block := chain.GetBlockByNumber(1)
+	expected := supplyInfo{
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(block.BaseFee(), big.NewInt(int64(block.GasUsed())))),
+		},
+		Number:     1,
+		Hash:       block.Hash(),
+		ParentHash: block.ParentHash(),
+	}
+	compareAsJSON(t, expected, output[expected.Number])
+}
+
+// TestSupplySameTxCreateSelfdestructToSelfThenTransfer checks that a contract
+// created and selfdestructed to itself in the same Osaka transaction burns its
+// balance once, and that the following plain-transfer block records no misc burn.
+func TestSupplySameTxCreateSelfdestructToSelfThenTransfer(t *testing.T) {
+	var (
+		config  = *params.MergedTestChainConfig
+		key1, _ = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr1   = crypto.PubkeyToAddress(key1.PublicKey)
+		recv    = common.HexToAddress("0x00000000000000000000000000000000000000bb")
+		eth1    = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
+		eth10   = new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))
+		gwei5   = new(big.Int).Mul(big.NewInt(5), big.NewInt(params.GWei))
+		alloc   = core.SystemContractAllocs()
+		nonce   uint64
+	)
+	alloc[addr1] = types.Account{Balance: eth10}
+	gspec := &core.Genesis{
+		Config:  &config,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   alloc,
+	}
+	signer := types.LatestSigner(gspec.Config)
+	created := crypto.CreateAddress(addr1, 0)
+
+	output, chain, err := testSupplyTracer(t, gspec, func(b *core.BlockGen) {
+		b.SetPoS()
+		var tx *types.Transaction
+		if nonce == 0 {
+			tx, _ = types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce:    nonce,
+				Value:    eth1,
+				Gas:      150000,
+				GasPrice: gwei5,
+				Data:     common.FromHex("0x30ff"), // ADDRESS SELFDESTRUCT
+			}), signer, key1)
+		} else {
+			tx, _ = types.SignTx(types.NewTx(&types.LegacyTx{
+				Nonce:    nonce,
+				To:       &recv,
+				Value:    common.Big1,
+				Gas:      21000,
+				GasPrice: gwei5,
+			}), signer, key1)
+		}
+		nonce++
+		b.AddTx(tx)
+	}, 2)
+	if err != nil {
+		t.Fatalf("failed to test supply tracer: %v", err)
+	}
+	requireReceiptSuccess(t, chain, 1)
+	requireReceiptSuccess(t, chain, 2)
+
+	statedb, _ := chain.State()
+	if got, exp := statedb.GetBalance(created), common.Big0; got.CmpBig(exp) != 0 {
+		t.Fatalf("same-tx created contract balance, got %v exp %v", got, exp)
+	}
+
+	block1 := chain.GetBlockByNumber(1)
+	compareAsJSON(t, supplyInfo{
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(block1.BaseFee(), big.NewInt(int64(block1.GasUsed())))),
+			Misc:    (*hexutil.Big)(eth1),
+		},
+		Number:     1,
+		Hash:       block1.Hash(),
+		ParentHash: block1.ParentHash(),
+	}, output[1])
+
+	block2 := chain.GetBlockByNumber(2)
+	compareAsJSON(t, supplyInfo{
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(block2.BaseFee(), big.NewInt(int64(block2.GasUsed())))),
+		},
+		Number:     2,
+		Hash:       block2.Hash(),
+		ParentHash: block2.ParentHash(),
+	}, output[2])
+}
+
+// TestSupplyAmsterdamSameTxCreateSelfdestructToSelf checks EIP-8246: a contract
+// created and selfdestructed to itself in the same Amsterdam transaction keeps
+// its balance, so the supply tracer must not record a misc burn.
+func TestSupplyAmsterdamSameTxCreateSelfdestructToSelf(t *testing.T) {
+	var (
+		config        = *params.MergedTestChainConfig
+		amsterdamTime = uint64(0)
+		key1, _       = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		addr1         = crypto.PubkeyToAddress(key1.PublicKey)
+		eth1          = new(big.Int).Mul(common.Big1, big.NewInt(params.Ether))
+		eth10         = new(big.Int).Mul(big.NewInt(10), big.NewInt(params.Ether))
+		gwei5         = new(big.Int).Mul(big.NewInt(5), big.NewInt(params.GWei))
+		alloc         = core.SystemContractAllocs()
+	)
+	config.AmsterdamTime = &amsterdamTime
+	alloc[addr1] = types.Account{Balance: eth10}
+	gspec := &core.Genesis{
+		Config:  &config,
+		BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc:   alloc,
+	}
+	signer := types.LatestSigner(gspec.Config)
+	created := crypto.CreateAddress(addr1, 0)
+
+	output, chain, err := testSupplyTracer(t, gspec, func(b *core.BlockGen) {
+		b.SetPoS()
+		tx, _ := types.SignTx(types.NewTx(&types.LegacyTx{
+			Nonce:    0,
+			Value:    eth1,
+			Gas:      1000000,
+			GasPrice: gwei5,
+			Data:     common.FromHex("0x30ff"), // ADDRESS SELFDESTRUCT
+		}), signer, key1)
+		b.AddTx(tx)
+	}, 1)
+	if err != nil {
+		t.Fatalf("failed to test supply tracer: %v", err)
+	}
+	requireReceiptSuccess(t, chain, 1)
+
+	statedb, _ := chain.State()
+	if got, exp := statedb.GetBalance(created), eth1; got.CmpBig(exp) != 0 {
+		t.Fatalf("amsterdam same-tx created contract balance, got %v exp %v", got, exp)
+	}
+
+	block := chain.GetBlockByNumber(1)
+	expected := supplyInfo{
+		Burn: &supplyInfoBurn{
+			EIP1559: (*hexutil.Big)(new(big.Int).Mul(block.BaseFee(), big.NewInt(int64(block.GasUsed())))),
+		},
+		Number:     1,
+		Hash:       block.Hash(),
+		ParentHash: block.ParentHash(),
+	}
+	compareAsJSON(t, expected, output[expected.Number])
+}
+
 func testSupplyTracer(t *testing.T, genesis *core.Genesis, gen func(b *core.BlockGen), numBlocks int) ([]supplyInfo, *core.BlockChain, error) {
 	engine := beacon.New(ethash.NewFaker())
 

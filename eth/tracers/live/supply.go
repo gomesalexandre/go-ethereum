@@ -83,6 +83,8 @@ type supplyTxCallstack struct {
 type supplyTracer struct {
 	delta       supplyInfo
 	txCallstack []supplyTxCallstack // Callstack for current transaction
+	sdDebitAddr common.Address
+	sdDebitAmt  *big.Int
 	logger      *lumberjack.Logger
 	chainConfig *params.ChainConfig
 }
@@ -203,6 +205,9 @@ func (s *supplyTracer) onBalanceChange(a common.Address, prevBalance, newBalance
 		s.delta.Issuance.Reward.Add(s.delta.Issuance.Reward, diff)
 	case tracing.BalanceIncreaseWithdrawal:
 		s.delta.Issuance.Withdrawals.Add(s.delta.Issuance.Withdrawals, diff)
+	case tracing.BalanceDecreaseSelfdestruct:
+		s.sdDebitAddr = a
+		s.sdDebitAmt = new(big.Int).Neg(diff)
 	case tracing.BalanceDecreaseSelfdestructBurn:
 		// BalanceDecreaseSelfdestructBurn is non-reversible as it happens
 		// at the end of the transaction.
@@ -213,7 +218,8 @@ func (s *supplyTracer) onBalanceChange(a common.Address, prevBalance, newBalance
 }
 
 func (s *supplyTracer) onTxStart(vm *tracing.VMContext, tx *types.Transaction, from common.Address) {
-	s.txCallstack = make([]supplyTxCallstack, 0, 1)
+	s.txCallstack = nil
+	s.sdDebitAmt = nil
 }
 
 // internalTxsHandler handles internal transactions burned amount
@@ -235,10 +241,12 @@ func (s *supplyTracer) onEnter(depth int, typ byte, from common.Address, to comm
 		calls: make([]supplyTxCallstack, 0),
 	}
 
-	// This is a special case of burned amount which has to be handled here
-	// which happens when type == selfdestruct and from == to.
-	if vm.OpCode(typ) == vm.SELFDESTRUCT && from == to && value.Cmp(common.Big0) == 1 {
-		call.burn = value
+	// The SELFDESTRUCT debit precedes the enter hook; a self-beneficiary alone does not burn.
+	if vm.OpCode(typ) == vm.SELFDESTRUCT {
+		if from == to && s.sdDebitAmt != nil && s.sdDebitAddr == from && s.sdDebitAmt.Cmp(value) == 0 {
+			call.burn = value
+		}
+		s.sdDebitAmt = nil
 	}
 
 	// Append call to the callstack, so we can fill the details in CaptureExit
@@ -248,9 +256,11 @@ func (s *supplyTracer) onEnter(depth int, typ byte, from common.Address, to comm
 func (s *supplyTracer) onExit(depth int, output []byte, gasLeft tracing.Gas, _ tracing.FrameGasUsage, err error, reverted bool) {
 	if depth == 0 {
 		// No need to handle Burned amount if transaction is reverted
-		if !reverted {
+		if !reverted && len(s.txCallstack) > 0 {
 			s.internalTxsHandler(&s.txCallstack[0])
 		}
+		s.txCallstack = nil
+		s.sdDebitAmt = nil
 		return
 	}
 
